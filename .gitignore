@@ -1,0 +1,8 @@
+# backups locais de trabalho
+index.backup-*.html
+*.backup-*.html
+
+# lixo do sistema
+Thumbs.db
+.DS_Store
+desktop.ini
