@@ -216,6 +216,12 @@
   .event .ctrls { display: flex; gap: 8px; align-items: center; }
   .event .ctrls select { flex: 1; padding: 8px 10px; font-size: var(--fs-small); }
   .event.noRA { border-color: var(--warn); background: var(--warn-soft); }
+  .sel-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+  .sel-bar .sel-cnt { width: 100%; font-size: var(--fs-tiny); font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--faint); }
+  .sel-bar .btn { width: auto; padding: 8px 12px; }
+  .event .ctrls .btn.so-este { width: auto; flex-shrink: 0; padding: 8px 12px; }
+  .ev-camada { display: inline-block; font-size: var(--fs-tiny); font-weight: 700; letter-spacing: .04em; text-transform: uppercase; border-radius: 7px; padding: 3px 8px; margin-bottom: 9px; color: var(--civic); background: var(--civic-soft); }
+  .ev-camada.alt { color: var(--warn); background: var(--warn-soft); border: 1px solid var(--warn); }
   .toggle {
     flex-shrink: 0; display: inline-flex; align-items: center; gap: 6px;
     font-size: var(--fs-small); font-weight: 600; color: var(--muted); cursor: pointer;
@@ -406,7 +412,7 @@
 
     <div class="card" id="events-card" style="display:none">
       <h2>Eventos encontrados</h2>
-      <p class="hint">Confira a <b>data/horário</b> e a <b>descrição</b> de cada evento (pode editar), ajuste a RA e desmarque os que <b>não</b> quer distribuir.</p>
+      <p class="hint">Confira a <b>data/horário</b> e a <b>descrição</b> de cada evento (pode editar) e ajuste a RA. Use os botões abaixo para marcar <b>a agenda toda</b>, <b>só uma camada</b> (paralela, de conhecimento) ou <b>só um compromisso</b>.</p>
       <div id="events-list"></div>
     </div>
   </section>
@@ -963,6 +969,15 @@
     { re: /para\s+conhecimento(?:\s+da\s+agenda)?/i, n: "Agenda de conhecimento" },
     { re: /agenda\s+fechada/i,            n: "Agenda fechada" }
   ];
+  // Paralela / conhecimento / fechada nao sao o roteiro principal: precisam saltar aos olhos.
+  function camadaDestaque(c){ var t = (c||"").trim(); return !!t && !/principal/i.test(t); }
+  function camadaCurta(c){
+    var t = (c||"").trim();
+    if (/paralel/i.test(t)) return "Agenda paralela";
+    if (/conhecimento/i.test(t)) return "Agenda de conhecimento";
+    if (/fechad/i.test(t)) return "Agenda fechada";
+    return t;
+  }
   // O texto colado veio do PDF oficial (campos com rótulo) ou é uma lista simples?
   function ehOficial(t){
     return /(quem\s+convida\s*:|melhor\s+hor[\u00e1a]rio[^:]{0,40}chegada|link\s+de\s+localiza[\u00e7c][\u00e3a]o\s*:|ascom\s*\/\s*cerimonial|\u2022)/i.test(t||"");
@@ -1077,9 +1092,44 @@
   ];
   function renderEvents(){
     var box = $("events-list"); box.innerHTML="";
+
+    // Selecao rapida: a agenda toda, uma camada inteira, ou nenhuma (para escolher a dedo)
+    var bar = document.createElement("div"); bar.className = "sel-bar";
+    var cnt = document.createElement("span"); cnt.className = "sel-cnt";
+    cnt.textContent = events.filter(function(e){ return e.on; }).length + " de " + events.length + " marcado(s) para distribuir";
+    bar.appendChild(cnt);
+    function botaoSel(txt, fn){
+      var b = document.createElement("button"); b.className = "btn ghost small"; b.textContent = txt;
+      b.addEventListener("click", function(){ fn(); saveSession(); renderEvents(); updateCounts(); });
+      bar.appendChild(b);
+    }
+    botaoSel("✔ Agenda toda", function(){ events.forEach(function(e){ e.on = true; }); });
+    botaoSel("✖ Nenhum", function(){ events.forEach(function(e){ e.on = false; }); });
+    var camadas = [];
+    events.forEach(function(e){ var c = (e.camada||"").trim(); if (c && camadas.indexOf(c) < 0) camadas.push(c); });
+    if (camadas.length > 1) camadas.forEach(function(c){
+      var qtd = events.filter(function(e){ return (e.camada||"").trim() === c; }).length;
+      var nome = camadaCurta(c).replace(/^Agenda /, "");
+      botaoSel((camadaDestaque(c) ? "🔶 " : "") + "Só a " + nome + " (" + qtd + ")", function(){
+        events.forEach(function(e){ e.on = ((e.camada||"").trim() === c); });
+      });
+    });
+    box.appendChild(bar);
+
     events.forEach(function(e){
       var div = document.createElement("div");
       div.className = "event" + (e.on?"":" off") + (e.ra?"":" noRA");
+
+      // Selo da camada: mostra de cara quando o compromisso e da agenda paralela
+      var camTag = document.createElement("span");
+      function pintaCamada(){
+        var c = (e.camada||"").trim();
+        camTag.style.display = c ? "" : "none";
+        camTag.className = "ev-camada" + (camadaDestaque(c) ? " alt" : "");
+        camTag.textContent = (camadaDestaque(c) ? "🔶 " : "") + camadaCurta(c);
+      }
+      pintaCamada();
+      div.appendChild(camTag);
 
       // Campos editáveis: Data/horário + Descrição completa
       var fields = document.createElement("div"); fields.className="ev-fields";
@@ -1118,7 +1168,7 @@
         else { inp = document.createElement("input"); inp.type = "text"; }
         inp.value = (e[f.k] || ""); inp.placeholder = f.ph || "";
         var w = document.createElement("div"); w.appendChild(l); w.appendChild(inp); xf.appendChild(w);
-        inp.addEventListener("input", function(){ e[f.k] = inp.value.trim(); saveSession(); });
+        inp.addEventListener("input", function(){ e[f.k] = inp.value.trim(); saveSession(); if (f.k === "camada") pintaCamada(); });
       });
       xdet.appendChild(xf); div.appendChild(xdet);
 
@@ -1128,7 +1178,13 @@
       var lab = document.createElement("label"); lab.className="toggle";
       var chk = document.createElement("input"); chk.type="checkbox"; chk.checked=e.on;
       lab.appendChild(chk); lab.appendChild(document.createTextNode("Enviar"));
-      ctrls.appendChild(sel); ctrls.appendChild(lab);
+      var bSo = document.createElement("button"); bSo.className = "btn ghost small so-este"; bSo.textContent = "Só este";
+      bSo.addEventListener("click", function(){
+        events.forEach(function(o){ o.on = (o === e); });
+        saveSession(); renderEvents(); updateCounts();
+        toast("Só este compromisso será distribuído");
+      });
+      ctrls.appendChild(sel); ctrls.appendChild(lab); ctrls.appendChild(bSo);
       div.appendChild(ctrls); box.appendChild(div);
 
       wInp.addEventListener("input", function(){ e.quando = wInp.value; saveSession(); });
@@ -1258,6 +1314,7 @@
     var cab = "*" + n + ") " + (hora ? hora + " — " : "") + ts.titulo + "*";
     var L = [cab];
     if (!hora) L.push("   ⏰ Horário a confirmar");
+    if (msgOpt.camada && camadaDestaque(x.camada)) L.push("   🔶 *" + camadaCurta(x.camada).toUpperCase() + "*");
     var priv = function(t){ return msgOpt.semTel ? tiraTel(t) : (t || ""); };
     if (ts.sobre && priv(ts.sobre)) L.push("   ℹ️ " + priv(ts.sobre));
     function add(k, txt){
@@ -1286,7 +1343,7 @@
     add("programa", x.programa);
     add("autoridades", x.autoridades);
     add("obs", x.obs);
-    add("camada", x.camada);
+    if (!camadaDestaque(x.camada)) add("camada", x.camada);   // as demais ja foram destacadas no topo
     return L.join("\n");
   }
   function icoDe(k){ for (var i=0;i<MSG_CAMPOS.length;i++) if (MSG_CAMPOS[i].k===k) return MSG_CAMPOS[i].ico; return "•"; }
@@ -1453,7 +1510,7 @@
           var lab = document.createElement("label"); lab.className="sel-line";
           var chk = document.createElement("input"); chk.type="checkbox"; chk.checked = geralInclui(x);
           var sp = document.createElement("span"); sp.className="who";
-          sp.textContent = (x.quando? x.quando+" · " : "") + (x.ra? x.ra+" · " : "") + x.desc;
+          sp.textContent = (camadaDestaque(x.camada) ? "🔶 " + camadaCurta(x.camada) + " · " : "") + (x.quando? x.quando+" · " : "") + (x.ra? x.ra+" · " : "") + x.desc;
           lab.appendChild(chk); lab.appendChild(sp); pcard.appendChild(lab);
           chk.addEventListener("change", function(){ geralSel[x.id]=chk.checked; saveGeralSel(); renderSendSoft(); });
         });
@@ -1553,7 +1610,7 @@
         allEvs.forEach(function(x){
           var lab=document.createElement("label"); lab.className="sel-line";
           var chk=document.createElement("input"); chk.type="checkbox"; chk.checked=apoioInclui(c.id, x);
-          var sp=document.createElement("span"); sp.className="who"; sp.textContent=(x.quando?x.quando+" · ":"")+(x.ra?x.ra+" · ":"")+x.desc;
+          var sp=document.createElement("span"); sp.className="who"; sp.textContent=(camadaDestaque(x.camada)?"🔶 "+camadaCurta(x.camada)+" · ":"")+(x.quando?x.quando+" · ":"")+(x.ra?x.ra+" · ":"")+x.desc;
           lab.appendChild(chk); lab.appendChild(sp); pcard.appendChild(lab);
           chk.addEventListener("change", (function(cid, ev){ return function(){ apoioSel[cid+"||"+ev.id]=this.checked; saveApoioSel(); renderSendSoft(); }; })(c.id, x));
         });
