@@ -281,6 +281,8 @@
   .qsheet .qra { text-align: center; color: var(--civic); font-weight: 600; font-size: var(--fs-small); margin: 2px 0 12px; }
   .qsheet .qmsg { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 11px 12px; font-size: var(--fs-small); white-space: pre-wrap; max-height: 40vh; overflow: auto; margin-bottom: 14px; line-height: 1.5; }
   .qsheet .qrow { display: flex; gap: 8px; margin-top: 8px; }
+  .qsheet .qhint { font-size: var(--fs-tiny); color: var(--faint); text-align: center; margin-top: 9px; line-height: 1.45; }
+  .qsheet .qauto { justify-content: center; margin: 9px 0 2px; font-size: var(--fs-small); }
   .qsheet .qrow .btn { flex: 1; width: auto; min-width: 0; }
 
   .banner {
@@ -447,6 +449,11 @@
     <div class="qra" id="q-ra"></div>
     <div class="qmsg" id="q-msg"></div>
     <button class="btn whats" id="q-open">Abrir no WhatsApp</button>
+    <div class="qhint" id="q-hint">O WhatsApp abre com a mensagem pronta: toque em enviar e volte para cá.</div>
+    <label class="sel-line qauto" id="q-auto-line">
+      <input type="checkbox" id="q-auto" checked>
+      <span class="who">Avançar sozinho quando eu voltar do WhatsApp</span>
+    </label>
     <div class="qrow">
       <button class="btn ghost" id="q-skip">Pular</button>
       <button class="btn civic" id="q-next">Próximo →</button>
@@ -462,7 +469,8 @@
   "use strict";
   var LS = { coord: "agra_coords_v1", tmpl: "agra_tmpl_v1", auth: "agra_auth_v1", log: "agra_log_v1",
              events: "agra_events_v1", sent: "agra_sent_v1", sel: "agra_sendsel_v1", texto: "agra_texto_v1",
-             coordBak: "agra_coords_bak_v1", geralSel: "agra_geralsel_v1", apoioSel: "agra_apoiosel_v1" };
+             coordBak: "agra_coords_bak_v1", geralSel: "agra_geralsel_v1", apoioSel: "agra_apoiosel_v1",
+             msgOpt: "agra_msgopt_v2", qAuto: "agra_qauto_v1" };
 
   // 35 RAs do DF + apelidos para detecção (ordem: mais específico primeiro)
   var RAS = [
@@ -511,7 +519,7 @@
 
   var DEFAULT_TMPL =
     "Olá, {nome}! 👋\n\n" +
-    "A agenda de {autoridade} inclui compromisso(s) na sua região ({ra}):\n\n" +
+    "Segue a agenda de {autoridade} para {ra} — {total} compromisso(s){data}:\n\n" +
     "{eventos}\n\n" +
     "Peço que organize a mobilização de apoio para recepcionar. Qualquer dúvida, me chame. Obrigado!";
 
@@ -538,7 +546,7 @@
   function extractQuando(block){
     var s = (block||"").replace(/\s+/g," ").trim();
     var low = norm(s);
-    var date = "", time = "";
+    var date = "", time = "", range = "", dur = "";
 
     // ---- HORA ----
     // Formato oficial: o bloco começa com o horário do compromisso.
@@ -559,8 +567,11 @@
         var me = s.match(/\b\d{1,2}\s+de\s+(?:janeiro|fevereiro|mar[çc]o|abril|maio|junho|julho|agosto|setembro|outubro|novembro|dezembro)(?:\s+de\s+\d{2,4})?\b/i);
         if (me) date = me[0];
       }
+      // intervalo "08:00-10:00" / "9h às 11h" -> hora de início + duração
+      var rg = s.match(/\b(\d{1,2}\s*[:h]\s*\d{0,2})\s*(?:-|\u2013|\u2014|\u00e0s|as|至)\s*(\d{1,2}\s*[:h]\s*\d{0,2})\b/i);
+      if (rg){ time = rg[1].replace(/\s+/g,""); range = rg[0].replace(/\s+/g," "); dur = rg[1].replace(/\s+/g,"") + " \u00e0s " + rg[2].replace(/\s+/g,""); }
       // hora genérica (formato simples)
-      time = (s.match(/\b\d{1,2}:\d{2}\b/) || [""])[0]
+      if (!time) time = (s.match(/\b\d{1,2}:\d{2}\b/) || [""])[0]
           || (s.match(/\b\d{1,2}\s*h(?:\s*\d{2})?\b/i) || [""])[0]
           || (s.match(/\b\d{1,2}\s*horas?\b/i) || [""])[0];
     }
@@ -570,26 +581,72 @@
     if (lead){
       desc = desc.slice(lead[0].length);                 // remove o horário-guia
       if (desc.indexOf("•") >= 0) desc = desc.split("•")[0];  // no oficial, título até o 1º "•"
+      // sem "•" (cópia que perdeu os bullets): corta no primeiro rótulo de campo
+      desc = desc.split(new RegExp("\\s(?=(?:" + STOP_LBL + ")\\s*:)", "i"))[0];
     } else {
       if (date) desc = desc.replace(date, " ");
+      if (range) desc = desc.replace(range, " ");
       if (time) desc = desc.replace(time, " ");
       if (time) desc = desc.replace(/\s+(?:[àa]s?|das?|dos?)\s*$/i, "");
     }
     desc = desc.replace(/\s+/g," ").trim();
     desc = desc.replace(/^[\s\-–—:,•|.]+/, "").replace(/[\s\-–—:,|]+$/,"").trim();
     if (!desc) desc = s;              // nunca perde o conteúdo
-    return { date: date, time: time, desc: desc };
+    return { date: date, time: time, desc: desc, dur: dur };
   }
-  // Link do mapa do evento (• Geolocalização: https://...) — para no espaço ou no "•"
+  // ---------- Extração de campos do formato oficial ----------
+  // Na agenda oficial cada evento traz os dados em campos separados por "•":
+  //   "• Quem convida: ... • Contato: ... • Local: ... • Endereço: ... • Link de localização: ..."
+  // Um campo termino no próximo "•" OU no próximo rótulo conhecido (quando o "•" se perde na cópia).
+  var STOP_LBL = "quem\\s+convida|quem\\s+recebe|contato|local|endere[çc]o|link\\s+de\\s+localiza[çc][ãa]o|" +
+                 "geolocaliza[çc][ãa]o|localiza[çc][ãa]o|dura[çc][ãa]o|melhor\\s+hor[áa]rio[^:•]{0,40}|" +
+                 "p[úu]blico\\s+estimado|programa[çc][ãa]o\\s+completa|autoridades[^:•]{0,16}confirmadas|" +
+                 "observa[çc][ãa]o|observa[çc][õo]es|representante|tema|pauta|preletor|traje|formac[ãa]o[^:•]{0,25}";
+  // Lê um campo pelo rótulo. Devolve "" quando o campo não existe no bloco.
+  function campo(block, lbl){
+    var re = new RegExp("(?:^|•|\\s)" + lbl + "\\s*:\\s*([\\s\\S]*?)(?=•|\\s(?:" + STOP_LBL + ")\\s*:|$)", "i");
+    var m = (block||"").match(re);
+    if (!m) return "";
+    return m[1].replace(/\s+/g," ").trim()
+               .replace(/^[-–—:;,|]+\s*/,"").replace(/[\s.,;|]+$/,"").trim();
+  }
+  // Link(s) do mapa: "Link de localização:" (oficial) ou "Geolocalização:" (formato antigo).
+  // Aceita mais de um link no mesmo campo (ex.: Concentração / Encerramento).
   function extractGeo(block){
-    var m = (block||"").match(/geolocaliza[çc][ãa]o:\s*(https?:\/\/[^\s•|]+)/i);
-    return m ? m[1].replace(/[.,;]+$/,"") : "";
+    var campoGeo = campo(block, "(?:link\\s+de\\s+)?(?:geo)?localiza[çc][ãa]o");
+    var urls = (campoGeo.match(/https?:\/\/[^\s•|]+/g) || []).map(function(u){ return u.replace(/[.,;]+$/,""); });
+    if (!urls.length){
+      // procura no bloco inteiro por links de mapa conhecidos
+      urls = ((block||"").match(/https?:\/\/(?:maps\.app\.goo\.gl|share\.google|(?:www\.)?google\.[a-z.]+\/maps|goo\.gl\/maps|maps\.google\.[a-z.]+)[^\s•|]*/gi) || [])
+               .map(function(u){ return u.replace(/[.,;]+$/,""); });
+    }
+    // remove duplicados preservando a ordem
+    var seen = {}, out = [];
+    urls.forEach(function(u){ if (!seen[u]){ seen[u]=1; out.push(u); } });
+    return out.join(" | ");
   }
-  // Endereço por extenso do evento (• Endereço: ... até o próximo "•")
-  function extractEndereco(block){
-    var m = (block||"").match(/endere[çc]o:\s*([^•]+)/i);
+  // Tira o marcador de camada que às vezes vem colado no fim do campo
+  // ("... - TAGUATINGA PARA CONHECIMENTO DA AGENDA" -> "... - TAGUATINGA")
+  function semCamada(v){
+    return (v||"").replace(/\s*(?:para\s+conhecimento(?:\s+da\s+agenda)?|agenda\s+(?:de\s+conhecimento|fechada|paralela|principal))\s*$/i, "")
+                  .replace(/[\s.,;|-]+$/,"").trim();
+  }
+  function extractEndereco(block){ return semCamada(campo(block, "endere[çc]o")); }
+  function extractLocal(block){ return semCamada(campo(block, "local")); }
+  function extractConvida(block){ return campo(block, "quem\\s+(?:convida|recebe)"); }
+  function extractContato(block){ return campo(block, "contato"); }
+  function extractDuracao(block){ return campo(block, "dura[çc][ãa]o"); }
+  function extractPublico(block){ return campo(block, "p[úu]blico\\s+estimado"); }
+  function extractPrograma(block){ return campo(block, "programa[çc][ãa]o\\s+completa"); }
+  function extractAutoridades(block){ return campo(block, "autoridades[^:•]{0,16}confirmadas"); }
+  function extractObs(block){ return campo(block, "observa[çc](?:[ãa]o|[õo]es)"); }
+  // "REPRESENTANTE: FULANO DE TAL, ASSESSOR VGDF - 99999-0000"
+  function extractRepresentante(block){
+    var m = (block||"").match(/representante\s*:\s*([\s\S]*?)(?=•|$)/i);
     return m ? m[1].replace(/\s+/g," ").trim().replace(/[.,;|]+$/,"") : "";
   }
+  // Tema / pauta do evento, quando informado
+  function extractTema(block){ return campo(block, "(?:tema|pauta|preletor)"); }
   // "Melhor horário para a chegada [da Governadora]: 9h30" -> "9h30"
   function extractChegada(block){
     var m = (block||"").match(/melhor\s+hor[áa]rio[^:]*chegada[^:]*:\s*([0-9]{1,2}\s*(?:h\s*[0-9]{0,2}|:\s*[0-9]{2}))/i);
@@ -898,21 +955,79 @@
   $("f-texto").value = load(LS.texto, "");
   $("f-texto").addEventListener("input", function(){ save(LS.texto, this.value); });
 
+  // Camadas oficiais do PDF da agenda
+  var CAMADAS = [
+    { re: /agenda\s+principal/i,          n: "Agenda principal" },
+    { re: /agenda\s+paralela/i,           n: "Agenda paralela" },
+    { re: /agenda\s+de\s+conhecimento/i,  n: "Agenda de conhecimento" },
+    { re: /para\s+conhecimento(?:\s+da\s+agenda)?/i, n: "Agenda de conhecimento" },
+    { re: /agenda\s+fechada/i,            n: "Agenda fechada" }
+  ];
+  // O texto colado veio do PDF oficial (campos com rótulo) ou é uma lista simples?
+  function ehOficial(t){
+    return /(quem\s+convida\s*:|melhor\s+hor[\u00e1a]rio[^:]{0,40}chegada|link\s+de\s+localiza[\u00e7c][\u00e3a]o\s*:|ascom\s*\/\s*cerimonial|\u2022)/i.test(t||"");
+  }
+  // Início de evento no oficial: horário-guia + TÍTULO em caixa alta.
+  // "09h00  AULÃO DA MULHER" abre evento; "- 10h30 Fala das Autoridades" (programação) não.
+  var EV_START = /(\d{1,2}\s*h\s*\d{0,2})\s+(?=["\u201c']?[A-Z\u00c0-\u00d6\u00d8-\u00de0-9][^a-z\u00e0-\u00ff]{5,})/g;
+  // Rejeita horários que são continuação de um campo ("Duração: 07h30 às 12h00",
+  // "chegada da Governadora: 08h30 REPRESENTANTE...", "- 10h30 Fala ...").
+  function ehInicioEvento(t, idx){
+    var j = idx - 1;
+    while (j >= 0 && /\s/.test(t.charAt(j))) j--;
+    if (j < 0) return true;                                   // começo do texto
+    var c = t.charAt(j);
+    if (c === ":" || c === "-" || c === "\u2013" || c === "\u2014" || c === "(" || c === "/") return false;
+    var prev = t.slice(Math.max(0, j - 5), j + 1);
+    if (/(?:^|\s)(?:[a\u00e0]s?|de|e|at[\u00e9e])$/i.test(prev)) return false;   // "das 8h às 10h"
+    return true;
+  }
+  // Nome da camada vigente na posição pos
+  function camadaEm(t, pos){
+    var antes = t.slice(0, pos), achou = "", best = -1;
+    CAMADAS.forEach(function(c){
+      var re = new RegExp(c.re.source, "gi"), mm, last = -1;
+      while ((mm = re.exec(antes))) last = mm.index;
+      if (last > best){ best = last; achou = c.n; }
+    });
+    return achou;
+  }
+  // Devolve [{txt, camada}] — um item por compromisso
   function splitEvents(text){
-    var t = (text||"").replace(/\r/g," ").trim();
-    if (!t) return [];
-    // Agenda oficial: eventos delimitados por "ASCOM/CERIMONIAL"; cada evento começa pelo horário.
-    if (/ascom\s*\/\s*cerimonial/i.test(t)){
-      return t.split(/ascom\s*\/\s*cerimonial/i).map(function(chunk){
-        var m = chunk.match(/\d{1,2}\s*h\s*\d{0,2}/);   // 1º horário do trecho = início do evento (descarta cabeçalho)
-        return m ? chunk.slice(m.index).replace(/\s+/g," ").trim() : "";
-      }).filter(function(b){ return b.length>2; });
+    var raw = (text||"").replace(/\r/g," ");
+    if (!raw.trim()) return [];
+
+    if (ehOficial(raw)){
+      // O PDF quebra o evento em dezenas de linhas soltas: achata tudo antes de dividir,
+      // senão cada pedaço vira um "evento" sem horário.
+      var t = raw.replace(/ascom\s*\/\s*cerimonial/gi, " ").replace(/\s+/g, " ").trim();
+      var idxs = [], m;
+      EV_START.lastIndex = 0;
+      while ((m = EV_START.exec(t))){ if (ehInicioEvento(t, m.index)) idxs.push(m.index); }
+      if (idxs.length){
+        var out = [];
+        for (var i = 0; i < idxs.length; i++){
+          var ini = idxs[i], fim = (i + 1 < idxs.length) ? idxs[i+1] : t.length;
+          var bloco = t.slice(ini, fim).trim();
+          if (bloco.length > 2) out.push({ txt: bloco, camada: camadaEm(t, ini) });
+        }
+        return out;
+      }
+      // Sem título em caixa alta: cai no delimitador ASCOM/CERIMONIAL, se existir
+      if (/ascom\s*\/\s*cerimonial/i.test(raw)){
+        return raw.split(/ascom\s*\/\s*cerimonial/i).map(function(chunk){
+          var mm = chunk.match(/\d{1,2}\s*h\s*\d{0,2}/);
+          return mm ? chunk.slice(mm.index).replace(/\s+/g," ").trim() : "";
+        }).filter(function(b){ return b.length>2; }).map(function(b){ return { txt: b, camada: "" }; });
+      }
     }
     // Formato simples: por linha em branco, ou uma linha por evento.
-    var blocks;
-    if (/\n\s*\n/.test(t)) blocks = t.split(/\n\s*\n+/);
-    else blocks = t.split(/\n+/);
-    return blocks.map(function(b){ return b.trim(); }).filter(function(b){ return b.length>2; });
+    var tt = raw.trim(), blocks;
+    if (/\n\s*\n/.test(tt)) blocks = tt.split(/\n\s*\n+/);
+    else blocks = tt.split(/\n+/);
+    return blocks.map(function(b){ return b.trim(); })
+                 .filter(function(b){ return b.length>2 && !/^-{2,}|^={2,}/.test(b); })
+                 .map(function(b){ return { txt: b, camada: camadaEm(tt, tt.indexOf(b)) }; });
   }
 
   $("parse").addEventListener("click", function(){
@@ -922,19 +1037,44 @@
     var gdate = detectDate(text);   // data do cabeçalho, aplicada a todos os eventos sem data própria
     sent = {}; sendSel = {}; geralSel = {}; apoioSel = {}; saveSent(); saveSel(); saveGeralSel(); saveApoioSel();   // nova agenda: zera "já enviados" e as seleções
     events = blocks.map(function(b,i){
-      var q = extractQuando(b);
+      var bt = b.txt, q = extractQuando(bt);
       var when = [q.date || gdate, q.time].filter(Boolean).join(" · ");
-      return { id: "e"+i+"-"+Math.floor(performance.now()), txt: b, quando: when, desc: q.desc, end: extractEndereco(b), geo: extractGeo(b), chegada: extractChegada(b), ra: detectRA(b), on: true };
+      return {
+        id: "e"+i+"-"+Math.floor(performance.now()),
+        txt: bt, quando: when, desc: q.desc,
+        chegada: extractChegada(bt), duracao: extractDuracao(bt) || q.dur || "",
+        local: extractLocal(bt), end: extractEndereco(bt), geo: extractGeo(bt),
+        convida: extractConvida(bt), contato: extractContato(bt),
+        publico: extractPublico(bt), repres: extractRepresentante(bt),
+        programa: extractPrograma(bt), autoridades: extractAutoridades(bt),
+        obs: extractObs(bt), tema: extractTema(bt), camada: b.camada || "",
+        ra: detectRA(bt), on: true
+      };
     });
     saveSession();
     renderEvents();
     $("events-card").style.display="block";
     var found = events.filter(function(e){ return e.ra; }).length;
-    toast(events.length+" evento(s) • "+found+" com RA detectada");
+    var comHora = events.filter(function(e){ return /\d/.test(e.quando||""); }).length;
+    toast(events.length+" evento(s) • "+comHora+" com hor\u00e1rio • "+found+" com RA");
     updateCounts();
     $("events-card").scrollIntoView({ behavior:"smooth", block:"start" });
   });
 
+  // Campos extras lidos do PDF oficial, editáveis na aba Agenda
+  var EXTRA_FIELDS = [
+    { k: "local",       lbl: "Local (nome do espa\u00e7o)", ph: "Ex.: JK Shopping" },
+    { k: "duracao",     lbl: "Dura\u00e7\u00e3o",          ph: "Ex.: 10h00 \u00e0s 11h00" },
+    { k: "convida",     lbl: "Quem convida",                 ph: "Ex.: Secretaria da Mulher" },
+    { k: "contato",     lbl: "Contato",                      ph: "Ex.: Maria Silva - 99999-0000" },
+    { k: "publico",     lbl: "P\u00fablico estimado",       ph: "Ex.: 300 pessoas" },
+    { k: "repres",      lbl: "Representante",                ph: "Ex.: FULANO DE TAL - 99999-0000" },
+    { k: "tema",        lbl: "Tema / pauta",                 ph: "" },
+    { k: "programa",    lbl: "Programa\u00e7\u00e3o",      ph: "", long: true },
+    { k: "autoridades", lbl: "Autoridades confirmadas",      ph: "", long: true },
+    { k: "obs",         lbl: "Observa\u00e7\u00e3o",       ph: "", long: true },
+    { k: "camada",      lbl: "Camada da agenda",             ph: "Ex.: Agenda paralela" }
+  ];
   function renderEvents(){
     var box = $("events-list"); box.innerHTML="";
     events.forEach(function(e){
@@ -966,6 +1106,22 @@
       fields.appendChild(wWrap); fields.appendChild(cWrap); fields.appendChild(dWrap); fields.appendChild(eWrap); fields.appendChild(gWrap);
       div.appendChild(fields);
 
+      // Demais dados lidos da agenda oficial — editáveis, entram na mensagem
+      var xdet = document.createElement("details"); xdet.className="tmpl";
+      var preenchidos = EXTRA_FIELDS.filter(function(f){ return (e[f.k]||"").toString().trim(); }).length;
+      xdet.innerHTML = '<summary>Mais dados do compromisso (' + preenchidos + ' preenchido(s))</summary>';
+      var xf = document.createElement("div"); xf.className="ev-fields";
+      EXTRA_FIELDS.forEach(function(f){
+        var l = document.createElement("span"); l.className="mini-lbl"; l.textContent = f.lbl;
+        var inp;
+        if (f.long){ inp = document.createElement("textarea"); inp.rows = 2; }
+        else { inp = document.createElement("input"); inp.type = "text"; }
+        inp.value = (e[f.k] || ""); inp.placeholder = f.ph || "";
+        var w = document.createElement("div"); w.appendChild(l); w.appendChild(inp); xf.appendChild(w);
+        inp.addEventListener("input", function(){ e[f.k] = inp.value.trim(); saveSession(); });
+      });
+      xdet.appendChild(xf); div.appendChild(xdet);
+
       var sel = document.createElement("select");
       fillRASelect(sel, e.ra);
       var ctrls = document.createElement("div"); ctrls.className="ctrls";
@@ -992,8 +1148,24 @@
   }
 
   // ---------- Enviar ----------
+  var EXTRA_CAMPOS = ["local","duracao","convida","contato","publico","repres","programa","autoridades","obs","tema","camada"];
   function evItem(e){
-    return { id: e.id, ra: e.ra || "", quando: e.quando || "", desc: (e.desc || e.txt || "").replace(/\n+/g," ").trim(), chegada: (e.chegada || "").trim(), end: (e.end || "").trim(), geo: (e.geo || "").trim() };
+    var o = { id: e.id, ra: e.ra || "", quando: e.quando || "",
+              desc: (e.desc || e.txt || "").replace(/\n+/g," ").trim(),
+              chegada: (e.chegada || "").trim(), end: (e.end || "").trim(), geo: (e.geo || "").trim() };
+    EXTRA_CAMPOS.forEach(function(k){ o[k] = (e[k] || "").toString().trim(); });
+    return o;
+  }
+  // "14/03/2026 · 08h30" -> { data: "14/03/2026", hora: "08h30" }
+  function splitQuando(q){
+    var parts = (q||"").split("\u00b7").map(function(x){ return x.trim(); }).filter(Boolean);
+    var data = "", hora = "";
+    parts.forEach(function(x){
+      if (/\d\s*[h:]/i.test(x) && !/\//.test(x)) { if (!hora) hora = x; }
+      else if (!data) data = x;
+    });
+    if (!data && !hora) { var q2 = (q||"").trim(); if (q2) { if (/\d\s*[h:]/i.test(q2)) hora = q2; else data = q2; } }
+    return { data: data, hora: hora };
   }
   function groupForSend(){
     var byRA = {};
@@ -1010,20 +1182,134 @@
     return byRA;
   }
 
+  // ---------- Conteúdo da mensagem ----------
+  // Cada linha do compromisso pode ser ligada/desligada pelo operador.
+  // O horário NUNCA é opcional: é a informação que o coordenador mais precisa.
+  var MSG_CAMPOS = [
+    { k: "data",        lbl: "Data",                    ico: "📅" },
+    { k: "chegada",     lbl: "Melhor horário p/ chegar", ico: "🕒" },
+    { k: "duracao",     lbl: "Duração",                 ico: "⏳" },
+    { k: "ra",          lbl: "Região (RA)",             ico: "🏙️" },
+    { k: "local",       lbl: "Local",                   ico: "🏢" },
+    { k: "end",         lbl: "Endereço",                ico: "📍" },
+    { k: "geo",         lbl: "Link do mapa",            ico: "🗺️" },
+    { k: "convida",     lbl: "Quem convida",            ico: "🙋" },
+    { k: "contato",     lbl: "Contato (tem telefone)",   ico: "☎️", off: true },
+    { k: "publico",     lbl: "Público estimado",        ico: "👥" },
+    { k: "repres",      lbl: "Representante (tem telefone)", ico: "🎤", off: true },
+    { k: "programa",    lbl: "Programação",             ico: "📋" },
+    { k: "autoridades", lbl: "Autoridades",             ico: "🎖️" },
+    { k: "tema",        lbl: "Tema / pauta",            ico: "🗣️" },
+    { k: "obs",         lbl: "Observação",              ico: "📝" },
+    { k: "camada",      lbl: "Camada da agenda",        ico: "🗂️" }
+  ];
+  // Telefones que vêm na agenda (organizador, cerimonial, representante) são de uso
+  // interno da equipe: por padrão NÃO vão na mensagem enviada ao coordenador.
+  // Casa "98452-5323", "(61) 98452-5323", "61 98452-5323", "3961-1728", "+55 61 9 8452 5323".
+  var TEL_RE = /(?:\+?55[\s.-]*)?(?:\(\s*\d{2}\s*\)|\b\d{2})?[\s.-]*\d?[\s.-]*\d{4}[\s.-]?\d{4}(?!\d)/g;
+  function tiraTel(v){
+    var out = (v || "").replace(TEL_RE, " ");
+    out = out.replace(/\(\s*\)/g, " ")
+             .replace(/\s*[-–—:;,|]\s*(?=[-–—:;,|]|$)/g, " ")
+             .replace(/\s{2,}/g, " ")
+             .replace(/^[\s\-–—:;,|]+/, "").replace(/[\s\-–—:;,|]+$/, "").trim();
+    return out.length < 3 ? "" : out;                 // sobrou só resto: não manda a linha
+  }
+  // Por padrão vai o que a agenda trouxer, menos o que carrega telefone.
+  function msgOptDefault(){
+    var o = { semTel: true };                          // filtro de telefones ligado
+    MSG_CAMPOS.forEach(function(c){ o[c.k] = !c.off; });
+    return o;
+  }
+  var msgOpt = (function(){
+    var salvo = load(LS.msgOpt, null), base = msgOptDefault();
+    if (salvo){
+      MSG_CAMPOS.forEach(function(c){ if (typeof salvo[c.k] === "boolean") base[c.k] = salvo[c.k]; });
+      if (typeof salvo.semTel === "boolean") base.semTel = salvo.semTel;
+    }
+    return base;
+  })();
+  function saveMsgOpt(){ save(LS.msgOpt, msgOpt); }
+
+  // Separa o NOME do compromisso (caixa alta, como vem no PDF) do texto descritivo
+  // que às vezes segue na mesma linha: "PRIMEIRO TORNEIO ... NO DF Esporte, inclusão e ..."
+  function tituloESobre(desc){
+    var t = (desc || "").trim();
+    if (!t) return { titulo: "Compromisso", sobre: "" };
+    var m = t.match(/^([^a-zà-ÿ]{8,}?)\s+(?=[A-ZÀ-ÖØ-Þ]?[a-zà-ÿ])/);
+    if (m){
+      var tit = m[1].replace(/[\s.,;:|-]+$/,"").trim();
+      var resto = t.slice(m[0].length).trim();
+      var mm = tit.match(/^(.*\S)\s+(\S{1,2})$/);          // "MOVIMENTO2.3 É" -> título + "É" na descrição
+      if (mm && mm[1].length >= 8){ tit = mm[1]; resto = (mm[2] + " " + resto).trim(); }
+      if (tit.length >= 8 && resto.length >= 12) return { titulo: tit, sobre: resto };
+    }
+    if (t.length > 110){
+      var corte = t.slice(0, 110), pos = corte.lastIndexOf(" ");
+      if (pos > 40) return { titulo: t.slice(0, pos).trim(), sobre: t.slice(pos).trim() };
+    }
+    return { titulo: t, sobre: "" };
+  }
+  // Monta o bloco de um compromisso, sempre começando pelo horário.
+  function itemMensagem(x, n, mostraRA, dataDia){
+    var qp = splitQuando(x.quando);
+    var hora = qp.hora || "";
+    var ts = tituloESobre(x.desc);
+    var cab = "*" + n + ") " + (hora ? hora + " — " : "") + ts.titulo + "*";
+    var L = [cab];
+    if (!hora) L.push("   ⏰ Horário a confirmar");
+    var priv = function(t){ return msgOpt.semTel ? tiraTel(t) : (t || ""); };
+    if (ts.sobre && priv(ts.sobre)) L.push("   ℹ️ " + priv(ts.sobre));
+    function add(k, txt){
+      var v = priv(txt);
+      if (msgOpt[k] && v) L.push("   " + icoDe(k) + " " + lblDe(k).replace(/ \(tem telefone\)/, "") + ": " + v);
+    }
+    // a data do dia já vai no cabeçalho da mensagem; aqui só quando o evento cai em outro dia
+    if (msgOpt.data && qp.data && qp.data !== dataDia) L.push("   📅 Data: " + qp.data);
+    // chegada só quando for diferente do horário do compromisso
+    if (msgOpt.chegada && x.chegada && normHora(x.chegada) && normHora(x.chegada) !== normHora(hora))
+      L.push("   🕒 Melhor horário p/ chegar: " + x.chegada);
+    add("duracao", x.duracao);
+    if (mostraRA) add("ra", x.ra);
+    add("local", x.local);
+    add("end", x.end);
+    if (msgOpt.geo && x.geo){
+      x.geo.split("|").map(function(u){ return u.trim(); }).filter(Boolean).forEach(function(u, i, arr){
+        L.push("   🗺️ Mapa" + (arr.length > 1 ? " " + (i+1) : "") + ": " + u);
+      });
+    }
+    add("convida", x.convida);
+    add("contato", x.contato);
+    add("publico", x.publico);
+    add("repres", x.repres);
+    add("tema", x.tema);
+    add("programa", x.programa);
+    add("autoridades", x.autoridades);
+    add("obs", x.obs);
+    add("camada", x.camada);
+    return L.join("\n");
+  }
+  function icoDe(k){ for (var i=0;i<MSG_CAMPOS.length;i++) if (MSG_CAMPOS[i].k===k) return MSG_CAMPOS[i].ico; return "•"; }
+  function lblDe(k){ for (var i=0;i<MSG_CAMPOS.length;i++) if (MSG_CAMPOS[i].k===k) return MSG_CAMPOS[i].lbl; return k; }
+
   function buildMessage(nome, ra, evs){
     var geral = (ra === ALL_RA), apoio = (ra === SUP_RA), mostraRA = geral || apoio;
-    var bullets = evs.map(function(x){
-      var when = x.quando ? "🗓️ " + x.quando + "\n   " : "";
-      var raL = (mostraRA && x.ra) ? "\n   🏙️ " + x.ra : "";   // agenda completa/apoiador: mostra a RA de cada evento
-      // mostra a chegada só quando informada e diferente do horário do slot
-      var chega = (x.chegada && normHora(x.chegada) && normHora(x.chegada) !== normHora(x.quando)) ? "\n   🕒 Chegar às " + x.chegada : "";
-      var end = x.end ? "\n   📍 " + x.end : "";
-      var geo = x.geo ? "\n   🗺️ " + x.geo : "";
-      return "• " + when + x.desc + raL + chega + end + geo;
-    }).join("\n\n");
+    // ordena por horário para o coordenador ler na sequência do dia
+    var ord = (evs || []).slice().sort(function(a,b){
+      var ha = normHora(splitQuando(a.quando).hora), hb = normHora(splitQuando(b.quando).hora);
+      if (!ha) return 1; if (!hb) return -1;
+      var pa = ha.split(":"), pb = hb.split(":");
+      return (+pa[0]*60 + +pa[1]) - (+pb[0]*60 + +pb[1]);
+    });
+    // {data} = data do dia (do 1º compromisso que tiver data)
+    var dataDia = "";
+    for (var i=0;i<ord.length && !dataDia;i++) dataDia = splitQuando(ord[i].quando).data;
+    var bullets = ord.map(function(x, i){ return itemMensagem(x, i+1, mostraRA, dataDia); }).join("\n\n");
     return tmpl
       .replace(/{nome}/g, nome || "coordenador(a)")
-      .replace(/{autoridade}/g, authority || "a autoridade")
+      .replace(/{autoridade}/g, authority || "nossa autoridade")
+      .replace(/{data}/g, dataDia ? " em " + dataDia : "")
+      .replace(/{total}/g, String(ord.length))
       .replace(/{ra}/g, geral ? "toda a agenda do dia" : (apoio ? "a agenda que separei para você" : ra))
       .replace(/{eventos}/g, bullets);
   }
@@ -1034,13 +1320,68 @@
     // editor de modelo
     var det = document.createElement("details"); det.className="tmpl";
     det.innerHTML = '<summary>Editar modelo da mensagem</summary>'+
-      '<div class="card"><p class="hint">Use os campos: <span class="tok">{nome}</span> <span class="tok">{ra}</span> <span class="tok">{autoridade}</span> <span class="tok">{eventos}</span></p>'+
+      '<div class="card"><p class="hint">Use os campos: <span class="tok">{nome}</span> <span class="tok">{ra}</span> <span class="tok">{autoridade}</span> <span class="tok">{data}</span> <span class="tok">{total}</span> <span class="tok">{eventos}</span></p>'+
       '<textarea id="tmpl-edit"></textarea>'+
       '<div class="row" style="margin-top:10px"><button class="btn ghost small" id="tmpl-reset">Restaurar padrão</button><button class="btn civic small" id="tmpl-save">Salvar modelo</button></div></div>';
     area.appendChild(det);
     $("tmpl-edit").value = tmpl;
     $("tmpl-save").addEventListener("click", function(){ tmpl = $("tmpl-edit").value; save(LS.tmpl, tmpl); renderSend(); toast("Modelo salvo"); });
     $("tmpl-reset").addEventListener("click", function(){ tmpl = DEFAULT_TMPL; save(LS.tmpl, tmpl); renderSend(); toast("Modelo restaurado"); });
+
+    // seletor do conteúdo de cada compromisso
+    var cdet = document.createElement("details"); cdet.className="tmpl";
+    cdet.innerHTML = '<summary>O que incluir em cada compromisso</summary>';
+    var ccard = document.createElement("div"); ccard.className="card";
+    var chint = document.createElement("p"); chint.className="hint";
+    chint.textContent = "O horário e o nome do compromisso vão sempre. Marque as demais informações que o coordenador deve receber.";
+    ccard.appendChild(chint);
+
+    // Trava de privacidade: nenhum telefone da agenda vai na mensagem
+    var plab = document.createElement("label"); plab.className="sel-line";
+    var pchk = document.createElement("input"); pchk.type="checkbox"; pchk.checked = msgOpt.semTel !== false;
+    var psp = document.createElement("span"); psp.className="who";
+    psp.innerHTML = "🔒 <b>Não enviar telefones</b> — remove qualquer número da mensagem";
+    plab.appendChild(pchk); plab.appendChild(psp); ccard.appendChild(plab);
+    pchk.addEventListener("change", function(){
+      msgOpt.semTel = pchk.checked; saveMsgOpt(); renderSendSoft();
+      toast(pchk.checked ? "Telefones removidos da mensagem" : "Atenção: telefones vão na mensagem");
+    });
+    var psep = document.createElement("div"); psep.className="hint"; psep.style.cssText="margin:10px 0 4px";
+    psep.textContent = "Informações de cada compromisso:";
+    ccard.appendChild(psep);
+    MSG_CAMPOS.forEach(function(c){
+      var lab = document.createElement("label"); lab.className="sel-line";
+      var chk = document.createElement("input"); chk.type="checkbox"; chk.checked = msgOpt[c.k] !== false;
+      var sp = document.createElement("span"); sp.className="who"; sp.textContent = c.ico + "  " + c.lbl;
+      lab.appendChild(chk); lab.appendChild(sp); ccard.appendChild(lab);
+      chk.addEventListener("change", function(){ msgOpt[c.k] = chk.checked; saveMsgOpt(); renderSendSoft(); });
+    });
+    var crow = document.createElement("div"); crow.className="row"; crow.style.marginTop="10px";
+    var bTudo = document.createElement("button"); bTudo.className="btn ghost small"; bTudo.textContent="\u2714 Agenda completa";
+    var bMin  = document.createElement("button"); bMin.className="btn ghost small";  bMin.textContent="S\u00f3 o essencial";
+    bTudo.addEventListener("click", function(){ MSG_CAMPOS.forEach(function(c){ msgOpt[c.k]=true; }); saveMsgOpt(); renderSend(); toast("Mensagem com todos os dados"); });
+    bMin.addEventListener("click", function(){
+      var essenciais = ["data","chegada","ra","local","end","geo"];
+      MSG_CAMPOS.forEach(function(c){ msgOpt[c.k] = essenciais.indexOf(c.k) >= 0; });
+      saveMsgOpt(); renderSend(); toast("Mensagem enxuta");
+    });
+    crow.appendChild(bTudo); crow.appendChild(bMin); ccard.appendChild(crow);
+    cdet.appendChild(ccard); area.appendChild(cdet);
+
+    // Copiar tudo de uma vez (para conferir ou colar em outro lugar)
+    var todas = collectSelected();
+    if (todas.length > 1){
+      var rowAll = document.createElement("div"); rowAll.className="row"; rowAll.style.marginBottom="12px";
+      var bAll2 = document.createElement("button"); bAll2.className="btn ghost small";
+      bAll2.textContent = "📋 Copiar as " + todas.length + " mensagens";
+      bAll2.addEventListener("click", function(){
+        var txt = collectSelected().map(function(it){
+          return "===== " + (it.coord.nome || "sem nome") + " · " + it.ra + " · " + fmtTel(it.coord.tel) + " =====\n" + it.msg;
+        }).join("\n\n\n");
+        copyText(txt);
+      });
+      rowAll.appendChild(bAll2); area.appendChild(rowAll);
+    }
 
     var byRA = groupForSend();
     var ras = Object.keys(byRA).sort(function(a,b){ return a.localeCompare(b,"pt"); });
@@ -1336,7 +1677,8 @@
     $("q-msg").textContent = it.msg;
     var ob = $("q-open"); ob.innerHTML = WA_ICON + "<span>Abrir no WhatsApp</span>"; ob.style.display = "";
     $("q-skip").style.display = ""; $("q-next").style.display = "";
-    $("q-close").textContent = "Fechar fila";
+    $("q-auto-line").style.display = ""; $("q-hint").style.display = "";
+    $("q-close").textContent = "Fechar fila (" + (queue.length - qIndex) + " restante(s))";
   }
   function renderQDone(){
     var enviados = qIndex;
@@ -1346,11 +1688,16 @@
     $("q-msg").textContent = "Você percorreu as mensagens selecionadas. Os envios abertos ficaram registrados na aba Relatório.";
     $("q-open").style.display = "none";
     $("q-skip").style.display = "none"; $("q-next").style.display = "none";
+    $("q-auto-line").style.display = "none"; $("q-hint").style.display = "none";
     $("q-close").textContent = "Concluir";
   }
   function closeQueue(){ $("qoverlay").classList.remove("show"); renderSendSoft(); updateQueueBar(); }
 
   $("q-start").addEventListener("click", startQueue);
+  // Marca o instante em que o WhatsApp foi aberto; ao voltar, a fila anda sozinha.
+  var qAbertoEm = 0;
+  $("q-auto").checked = load(LS.qAuto, true) !== false;
+  $("q-auto").addEventListener("change", function(){ save(LS.qAuto, this.checked); });
   $("q-open").addEventListener("click", function(){
     var it = queue[qIndex]; if (!it) return;
     var d = alreadySentToday(it.coord);
@@ -1358,15 +1705,25 @@
     window.open("https://wa.me/" + waNumber(it.coord.tel) + "?text=" + encodeURIComponent(it.msg), "_blank");
     logSend(it.coord, it.ra, it.evs, true);            // registra sem toast (silencioso)
     sent[it.ra + "||" + it.coord.id] = true; saveSent();  // marca enviado -> some da lista ao fechar a fila
-    this.textContent = "✓ Aberto — toque em “Próximo →”";
+    qAbertoEm = Date.now();
+    this.textContent = $("q-auto").checked ? "✓ Aberto — volte para cá quando enviar" : "✓ Aberto — toque em “Próximo →”";
   });
-  $("q-next").addEventListener("click", function(){ qIndex++; renderQStep(); });
-  $("q-skip").addEventListener("click", function(){ qIndex++; renderQStep(); });
+  $("q-next").addEventListener("click", function(){ qAbertoEm = 0; qIndex++; renderQStep(); });
+  $("q-skip").addEventListener("click", function(){ qAbertoEm = 0; qIndex++; renderQStep(); });
   $("q-close").addEventListener("click", closeQueue);
 
-  // Ao voltar para o app (ex.: depois de enviar no WhatsApp), atualiza a lista: os enviados somem.
-  document.addEventListener("visibilitychange", function(){ if (!document.hidden) renderSendSoft(); });
-  window.addEventListener("focus", function(){ renderSendSoft(); });
+  // Voltou do WhatsApp: anda para a próxima pessoa da fila sozinho.
+  // O intervalo mínimo evita pular quando o navegador bloqueia a aba nova e o foco volta na hora.
+  function aoVoltarParaOApp(){
+    renderSendSoft();
+    if (!$("qoverlay").classList.contains("show")) return;
+    if (!$("q-auto").checked || !qAbertoEm) return;
+    if (Date.now() - qAbertoEm < 1200) return;
+    qAbertoEm = 0; qIndex++; renderQStep();
+    if (qIndex < queue.length) toast("Próximo: " + (queue[qIndex].coord.nome || "sem nome"));
+  }
+  document.addEventListener("visibilitychange", function(){ if (!document.hidden) aoVoltarParaOApp(); });
+  window.addEventListener("focus", aoVoltarParaOApp);
 
   // ---------- Relatório ----------
   function logSend(coord, ra, itens, silent){
